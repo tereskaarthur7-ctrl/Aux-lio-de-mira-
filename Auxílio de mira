@@ -1,0 +1,443 @@
+-- aim_platform.lua
+-- Plataforma de treino de mira para LuaDroid (Android)
+-- 100% legítimo: NÃO interage com jogos. Serve para treinar, medir e exportar histórico.
+
+-- Dependências: LuaDroid com luajava (padrão)
+local activity = activity or luajava.bindClass("com.androlua.LuaActivity").getInstance()
+
+-- Android bindings
+local View = luajava.bindClass("android.view.View")
+local SurfaceView = luajava.bindClass("android.view.SurfaceView")
+local SurfaceHolder = luajava.bindClass("android.view.SurfaceHolder")
+local MotionEvent = luajava.bindClass("android.view.MotionEvent")
+local Paint = luajava.bindClass("android.graphics.Paint")
+local Color = luajava.bindClass("android.graphics.Color")
+local Canvas = luajava.bindClass("android.graphics.Canvas")
+local Runnable = luajava.bindClass("java.lang.Runnable")
+local Thread = luajava.bindClass("java.lang.Thread")
+local LinearLayout = luajava.bindClass("android.widget.LinearLayout")
+local Button = luajava.bindClass("android.widget.Button")
+local TextView = luajava.bindClass("android.widget.TextView")
+local Spinner = luajava.bindClass("android.widget.Spinner")
+local ArrayAdapter = luajava.bindClass("android.widget.ArrayAdapter")
+local EditText = luajava.bindClass("android.widget.EditText")
+local Toast = luajava.bindClass("android.widget.Toast")
+local File = luajava.bindClass("java.io.File")
+local FileOutputStream = luajava.bindClass("java.io.FileOutputStream")
+local OutputStreamWriter = luajava.bindClass("java.io.OutputStreamWriter")
+local BufferedWriter = luajava.bindClass("java.io.BufferedWriter")
+local JSONObject = luajava.bindClass("org.json.JSONObject")
+local JSONArray = luajava.bindClass("org.json.JSONArray")
+local DisplayMetrics = luajava.bindClass("android.util.DisplayMetrics")
+local Gravity = luajava.bindClass("android.view.Gravity")
+local ScrollView = luajava.bindClass("android.widget.ScrollView")
+local SimpleDateFormat = luajava.bindClass("java.text.SimpleDateFormat")
+local Locale = luajava.bindClass("java.util.Locale")
+local Environment = luajava.bindClass("android.os.Environment")
+
+-- Screen size
+local SCREEN_W, SCREEN_H
+do
+  local metrics = DisplayMetrics.new()
+  activity.getWindowManager():getDefaultDisplay():getMetrics(metrics)
+  SCREEN_W = metrics.widthPixels
+  SCREEN_H = metrics.heightPixels
+end
+
+-- Storage paths
+local baseDir = tostring(Environment.getExternalStorageDirectory():getAbsolutePath()) .. "/AimTrainer"
+local exportDir = baseDir .. "/exports"
+-- ensure directories
+local function ensureDir(path)
+  local f = File(path)
+  if not f:exists() then f:mkdirs() end
+end
+ensureDir(baseDir)
+ensureDir(exportDir)
+
+-- Simple JSON helpers (fallback to manual)
+local json = {}
+function json.readFile(path)
+  local f = File(path)
+  if not f:exists() then return nil end
+  local fis = luajava.new(FileInputStream, f)
+  local bytes = luajava.newInstance("byte[]", f:length())
+  fis:read(bytes)
+  fis:close()
+  local str = luajava.tostring(bytes)
+  return str
+end
+
+-- We'll use simple Lua serialization for history (safer & straightforward)
+local function saveTableToFile(tbl, path)
+  local ok, err = pcall(function()
+    local file = io.open(path, "w+")
+    file:write(textutils and textutils.serialize(tbl) or (json_encode and json_encode(tbl) or require("serpent").block(tbl)))
+    file:close()
+  end)
+  return ok, err
+end
+
+local function loadTableFromFile(path)
+  local file = io.open(path, "r")
+  if not file then return nil end
+  local content = file:read("*a")
+  file:close()
+  local success, tbl = pcall(function() return load("return "..content)() end)
+  if success then return tbl end
+  return nil
+end
+
+-- history path
+local historyPath = baseDir .. "/history.lua"
+
+-- default state + settings
+local modes = {"Static", "Moving", "Flick"}
+local state = {
+  mode = "Static",
+  duration = 60, -- segundos
+  spawnInterval = 1.0,
+  running = false,
+  score = 0,
+  hits = 0,
+  misses = 0,
+  targets = {},
+  lastSpawn = 0,
+  timeLeft = 0,
+  touchX = -1000, touchY = -1000,
+  history = loadTableFromFile(historyPath) or {}
+}
+
+-- helper random
+math.randomseed(os.time())
+local function rnd(a,b) return math.random()*(b-a)+a end
+
+-- create UI
+local root = LinearLayout(activity)
+root:setOrientation(LinearLayout.VERTICAL)
+
+-- top controls: mode spinner, duration field, spawn interval field
+local ctrlLayout = LinearLayout(activity)
+ctrlLayout:setOrientation(LinearLayout.HORIZONTAL)
+ctrlLayout:setPadding(8,8,8,8)
+
+local modeSpinner = Spinner(activity)
+local adapter = ArrayAdapter(activity, android.R.layout.simple_spinner_item, luajava.convertArray({"Static","Moving","Flick"}))
+adapter:setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+modeSpinner:setAdapter(adapter)
+modeSpinner:setSelection(0)
+
+local durationInput = EditText(activity)
+durationInput:setEms(4)
+durationInput:setText(tostring(state.duration))
+
+local spawnInput = EditText(activity)
+spawnInput:setEms(4)
+spawnInput:setText(tostring(state.spawnInterval))
+
+local btnStart = Button(activity)
+btnStart:setText("Iniciar Sessão")
+
+local btnHistory = Button(activity)
+btnHistory:setText("Histórico / Export")
+
+ctrlLayout:addView(modeSpinner)
+ctrlLayout:addView(durationInput)
+ctrlLayout:addView(spawnInput)
+ctrlLayout:addView(btnStart)
+ctrlLayout:addView(btnHistory)
+root:addView(ctrlLayout)
+
+-- info text
+local info = TextView(activity)
+info:setText("Modo: Static  | Duração: 60s | Spawn: 1.0s")
+info:setPadding(10,10,10,10)
+root:addView(info)
+
+-- surface view for targets
+local surface = luajava.newInstance("android.view.SurfaceView", activity)
+root:addView(surface, LinearLayout.LayoutParams(-1, 0, 1))
+
+-- bottom bar: score, hits, misses
+local statusBar = LinearLayout(activity)
+statusBar:setOrientation(LinearLayout.HORIZONTAL)
+statusBar:setPadding(8,8,8,8)
+
+local scoreTxt = TextView(activity); scoreTxt:setText("Score: 0"); scoreTxt:setPadding(10,0,10,0)
+local hitsTxt = TextView(activity); hitsTxt:setText("Hits: 0"); hitsTxt:setPadding(10,0,10,0)
+local missesTxt = TextView(activity); missesTxt:setText("Misses: 0"); missesTxt:setPadding(10,0,10,0)
+local timeTxt = TextView(activity); timeTxt:setText("Time: 0s"); timeTxt:setPadding(10,0,10,0)
+
+statusBar:addView(scoreTxt); statusBar:addView(hitsTxt); statusBar:addView(missesTxt); statusBar:addView(timeTxt)
+root:addView(statusBar)
+
+-- set content
+activity.setContentView(root)
+
+-- paints and holder
+local holder = surface:getHolder()
+local pBg = Paint.new(); pBg:setColor(Color.parseColor("#0f0f12"))
+local pTarget = Paint.new(); pTarget:setColor(Color.parseColor("#e74c3c"))
+local pHead = Paint.new(); pHead:setColor(Color.parseColor("#ffffff"))
+local pOutline = Paint.new(); pOutline:setColor(Color.parseColor("#000000")); pOutline:setStrokeWidth(4); pOutline:setStyle(Paint.Style.STROKE)
+local pTouch = Paint.new(); pTouch:setColor(Color.parseColor("#3498db")); pTouch:setStyle(Paint.Style.STROKE); pTouch:setStrokeWidth(5)
+local pText = Paint.new(); pText:setColor(Color.parseColor("#ffffff")); pText:setTextSize(36)
+
+-- spawn target
+local function spawnTarget()
+  local r = (state.mode == "Flick") and rnd(18,28) or rnd(28,48)
+  local x = rnd(r+10, SCREEN_W - r - 10)
+  local y = rnd(r+80, SCREEN_H - r - 60)
+  local t = {
+    x = x, y = y, r = r,
+    vx = (state.mode == "Moving") and rnd(-120,120) or 0,
+    vy = (state.mode == "Moving") and rnd(-120,120) or 0,
+    life = (state.mode == "Flick") and rnd(0.6,1.1) or 6
+  }
+  table.insert(state.targets, t)
+end
+
+-- touch handling
+surface:setOnTouchListener(luajava.createProxy("android.view.View$OnTouchListener", {
+  onTouch = function(v, ev)
+    local action = ev:getAction()
+    if action == MotionEvent.ACTION_DOWN or action == MotionEvent.ACTION_MOVE then
+      state.touchX = ev:getX()
+      state.touchY = ev:getY()
+      if action == MotionEvent.ACTION_DOWN and state.running then
+        local hitSomething = false
+        for i=#state.targets,1,-1 do
+          local t = state.targets[i]
+          local dx = state.touchX - t.x
+          local dy = state.touchY - t.y
+          local dist = math.sqrt(dx*dx + dy*dy)
+          if dist <= t.r then
+            hitSomething = true
+            local headCx, headCy = t.x, t.y - t.r*0.4
+            local dhx = state.touchX - headCx
+            local dhy = state.touchY - headCy
+            local distHead = math.sqrt(dhx*dhx + dhy*dhy)
+            if distHead <= t.r*0.45 then
+              state.score = state.score + 200
+            else
+              state.score = state.score + 60
+            end
+            state.hits = state.hits + 1
+            table.remove(state.targets, i)
+          end
+        end
+        if not hitSomething then
+          state.score = math.max(0, state.score - 10)
+          state.misses = state.misses + 1
+        end
+      end
+    elseif action == MotionEvent.ACTION_UP then
+      state.touchX = -1000; state.touchY = -1000
+    end
+    return true
+  end
+}))
+
+-- draw/update loop
+local runningThread = true
+local lastTime = os.clock()
+local function update(dt)
+  if not state.running then return end
+  state.timeLeft = math.max(0, state.timeLeft - dt)
+  state.lastSpawn = state.lastSpawn + dt
+  if state.lastSpawn >= state.spawnInterval then
+    spawnTarget()
+    state.lastSpawn = state.lastSpawn - state.spawnInterval
+  end
+  for i=#state.targets,1,-1 do
+    local t = state.targets[i]
+    if state.mode == "Moving" then
+      t.x = t.x + t.vx * dt
+      t.y = t.y + t.vy * dt
+      if t.x - t.r < 0 then t.x = t.r; t.vx = -t.vx end
+      if t.x + t.r > SCREEN_W then t.x = SCREEN_W - t.r; t.vx = -t.vx end
+      if t.y - t.r < 0 then t.y = t.r; t.vy = -t.vy end
+      if t.y + t.r > SCREEN_H then t.y = SCREEN_H - t.r; t.vy = -t.vy end
+    end
+    t.life = t.life - dt
+    if t.life <= 0 then
+      table.remove(state.targets, i)
+      state.misses = state.misses + 1
+    end
+  end
+
+  if state.timeLeft <= 0 then
+    state.running = false
+    -- save session to history
+    local nowFmt = SimpleDateFormat.new("yyyy-MM-dd HH:mm:ss", Locale:getDefault()):format(java.lang.System.currentTimeMillis())
+    local session = {
+      timestamp = tostring(nowFmt),
+      mode = state.mode,
+      duration = state.duration,
+      score = state.score,
+      hits = state.hits,
+      misses = state.misses,
+      headshot_pct = (state.hits > 0) and string.format("%.1f", (state.score / 200) / state.hits * 100) or "0.0"
+    }
+    table.insert(state.history, 1, session)
+    saveTableToFile(state.history, historyPath)
+    activity.runOnUiThread(luajava.createProxy("java.lang.Runnable", { run = function() Toast:makeText(activity, "Sessão salva.", Toast.LENGTH_SHORT):show() end }))
+  end
+end
+
+local function draw()
+  local canvas = holder:lockCanvas()
+  if not canvas then return end
+  canvas:drawColor(Color.parseColor("#0f0f12"))
+  -- targets
+  for _, t in ipairs(state.targets) do
+    pTarget:setStyle(Paint.Style.FILL)
+    canvas:drawCircle(t.x, t.y, t.r, pTarget)
+    local headR = t.r * 0.45
+    canvas:drawCircle(t.x, t.y - t.r*0.4, headR, pHead)
+    canvas:drawCircle(t.x, t.y, t.r, pOutline)
+  end
+  if state.touchX > 0 and state.touchY > 0 then
+    canvas:drawCircle(state.touchX, state.touchY, 30, pTouch)
+  end
+  -- text
+  canvas:drawText("Score: "..state.score, 20, 50, pText)
+  canvas:drawText("Hits: "..state.hits.."  Misses: "..state.misses, 220, 50, pText)
+  canvas:drawText("Alvos: "..#state.targets, 20, 90, pText)
+  canvas:drawText("Modo: "..state.mode, 20, 130, pText)
+  if state.timeLeft > 0 then
+    canvas:drawText("Time: "..math.floor(state.timeLeft+0.5).."s", SCREEN_W - 220, 50, pText)
+  else
+    canvas:drawText("Sessão encerrada. Toque Reiniciar.", SCREEN_W/2 - 200, SCREEN_H/2, pText)
+  end
+  holder:unlockCanvasAndPost(canvas)
+end
+
+-- game loop thread
+local runnable = luajava.createProxy("java.lang.Runnable", {
+  run = function()
+    while runningThread do
+      local now = os.clock()
+      local dt = now - lastTime
+      lastTime = now
+      update(dt)
+      draw()
+      Thread.sleep(16)
+    end
+  end
+})
+local thread = Thread.new(runnable)
+thread:start()
+
+-- UI button actions
+btnStart:setOnClickListener(luajava.createProxy("android.view.View$OnClickListener", {
+  onClick = function()
+    -- read settings
+    state.mode = tostring(modeSpinner:getSelectedItem())
+    state.duration = tonumber(tostring(durationInput:getText())) or 60
+    state.spawnInterval = tonumber(tostring(spawnInput:getText())) or ((state.mode == "Flick") and 0.7 or 1.0)
+    state.targets = {}
+    state.score = 0; state.hits = 0; state.misses = 0; state.lastSpawn = 0
+    state.timeLeft = state.duration
+    state.running = true
+    info:setText(string.format("Modo: %s  | Duração: %ds | Spawn: %.2fs", state.mode, state.duration, state.spawnInterval))
+    Toast:makeText(activity, "Sessão iniciada ("..state.mode..")", Toast.LENGTH_SHORT):show()
+  end
+}))
+
+btnHistory:setOnClickListener(luajava.createProxy("android.view.View$OnClickListener", {
+  onClick = function()
+    -- show history in new activity-like layout (simple scroll)
+    local sv = ScrollView(activity)
+    local ll = LinearLayout(activity); ll:setOrientation(LinearLayout.VERTICAL); ll:setPadding(10,10,10,10)
+    sv:addView(ll)
+    local hdr = TextView(activity); hdr:setText("Histórico de Sessões (mais recentes primeiro)"); hdr:setPadding(0,0,0,8)
+    ll:addView(hdr)
+    if #state.history == 0 then
+      local t = TextView(activity); t:setText("Nenhuma sessão salva ainda."); ll:addView(t)
+    else
+      for i, s in ipairs(state.history) do
+        local t = TextView(activity)
+        t:setText(string.format("%d) [%s] Modo:%s Dur:%ds Score:%d Hits:%d Misses:%d", i, s.timestamp, s.mode, s.duration, s.score, s.hits, s.misses))
+        t:setPadding(0,6,0,6)
+        ll:addView(t)
+      end
+    end
+
+    local btnExport = Button(activity); btnExport:setText("Exportar CSV")
+    local btnClose = Button(activity); btnClose:setText("Fechar")
+    ll:addView(btnExport); ll:addView(btnClose)
+
+    -- temporary view as dialog: replace content view and add back on close
+    local oldView = activity.getWindow():getDecorView():getRootView()
+    activity.setContentView(sv)
+
+    btnExport:setOnClickListener(luajava.createProxy("android.view.View$OnClickListener", {
+      onClick = function()
+        -- build CSV
+        local csv = "timestamp,mode,duration,score,hits,misses\n"
+        for _, s in ipairs(state.history) do
+          csv = csv .. string.format('"%s",%s,%d,%d,%d,%d\n', s.timestamp, s.mode, s.duration, s.score, s.hits, s.misses)
+        end
+        -- write
+        local name = exportDir .. "/aim_export_" .. os.date("%Y%m%d_%H%M%S") .. ".csv"
+        local f = io.open(name, "w+")
+        if f then
+          f:write(csv); f:close()
+          Toast:makeText(activity, "Exportado: "..name, Toast.LENGTH_SHORT):show()
+        else
+          Toast:makeText(activity, "Falha ao exportar.", Toast.LENGTH_SHORT):show()
+        end
+      end
+    }))
+
+    btnClose:setOnClickListener(luajava.createProxy("android.view.View$OnClickListener", {
+      onClick = function()
+        activity.setContentView(root)
+      end
+    }))
+  end
+}))
+
+-- utility save function (simple serialization using Lua code)
+function saveTableToFile(tbl, path)
+  local ok, err = pcall(function()
+    local file = io.open(path, "w+")
+    file:write("return "..serialize(tbl))
+    file:close()
+  end)
+  return ok, err
+end
+
+-- small serializer (safe for our simple table structure)
+function serialize(tbl)
+  local function esc(s)
+    return tostring(s)
+  end
+  local parts = {"{"}
+  for i,v in ipairs(tbl) do
+    parts[#parts+1] = "{"
+    for k2,v2 in pairs(v) do
+      local line
+      if type(v2) == "number" then line = string.format("%s=%s,", k2, v2)
+      else line = string.format("%s=%q,", k2, tostring(v2)) end
+      parts[#parts+1] = line
+    end
+    parts[#parts+1] = "},"
+  end
+  parts[#parts+1] = "}"
+  return table.concat(parts)
+end
+
+-- ensure history file exists (save on start)
+saveTableToFile(state.history, historyPath)
+
+-- cleanup on pause
+activity.onPause = function()
+  runningThread = false
+  -- save history
+  saveTableToFile(state.history, historyPath)
+end
+
+-- initial toast
+Toast:makeText(activity, "Aim Trainer Plataforma inicializada. Use em primeiro plano. Não interage com jogos.", Toast.LENGTH_LONG):show()
